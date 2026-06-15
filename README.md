@@ -1,2 +1,274 @@
-# ha-noaa_weather_radio
-Send NOAA weather alerts from an RTL-SDR to Home Assistant
+# ha-weather-radio
+
+Receives NOAA Weather Radio via an RTL-SDR USB dongle, streams the audio to an Icecast server, and decodes SAME (Specific Area Message Encoding) alert data, forwarding it as human-readable JSON to the Home Assistant REST API.
+
+## Requirements
+
+- An RTL-SDR USB dongle (any RTL2832U-based receiver).
+- A host that can pass the USB device through to Docker (Linux is simplest; the container runs `privileged` for USB access).
+- Docker with the Compose plugin (`docker compose`).
+- An Icecast server to receive the audio stream (optional — the SAME decoder works without it).
+- A Home Assistant instance with a long-lived access token (optional — used for the alert sensor).
+
+## Architecture
+
+```
+RTL-SDR USB Dongle
+       │
+       ▼
+    rtl_fm (FM demodulation, raw PCM output)
+       │
+       ▼
+     tee ──┬──▶ FIFO ──▶ signal_monitor.sh   (audio RMS analysis)
+           │
+           ├──▶ FIFO ──▶ ffmpeg (libmp3lame) ──▶ Icecast Server
+           │
+           └──▶ stdout ──▶ multimon-ng (SAME/EAS) ──▶ same_handler.py ──▶ Home Assistant API
+```
+
+### Two Outputs
+
+1. **Audio stream → Icecast**: Continuous NOAA Weather Radio audio as MP3 (32 kbps CBR mono, with lowpass filtering to tame hiss).
+2. **SAME alerts → Home Assistant**: Decoded SAME alert data sent as a single sensor entity with rich attributes. Alert state is persisted to disk so it survives container restarts.
+
+### Components
+
+| Component | Tool | Purpose |
+|-----------|------|---------|
+| FM Demodulation | `rtl_fm` | Receives and demodulates NOAA WB radio signal |
+| Audio Encoding & Streaming | `ffmpeg` (libmp3lame) | Encodes raw PCM to MP3 and pushes to Icecast in one process |
+| SAME Decoding | `multimon-ng` | Decodes SAME/EAS digital headers from audio |
+| Alert Processing | `same_handler.py` | Parses SAME codes, resolves to human-readable text, sends to HA, persists state |
+| Signal Monitoring | `signal_monitor.sh` | Monitors audio RMS levels for signal quality |
+| Process Supervisor | `entrypoint.sh` | Manages all processes with restart/backoff |
+| Decode Self-Test | `same_test.py` | Synthetic and live SAME decode verification |
+
+## Quick Start
+
+1. **Find your NOAA frequency**: Look up your local NOAA Weather Radio station at [weather.gov/nwr/station_listing](https://www.weather.gov/nwr/station_listing).
+
+2. **Configure environment**. Copy the example file and edit it — `docker compose` reads variables from `.env` automatically:
+
+```bash
+cp .env.example .env
+```
+
+```bash
+NOAA_FREQ=162.550M
+ICECAST_HOST=192.168.1.100
+ICECAST_PORT=8000
+ICECAST_MOUNT=/noaa
+ICECAST_PASSWORD=your_icecast_source_password
+HA_URL=http://192.168.1.100:8123
+HA_TOKEN=your_long_lived_access_token
+HA_ENTITY_ID=sensor.noaa_weather_radio
+```
+
+   You can also set these values directly in [docker-compose.yml](docker-compose.yml) if you prefer.
+
+3. **Plug in the RTL-SDR USB dongle**.
+
+4. **Start the service**:
+
+```bash
+docker compose up -d
+```
+
+5. **Check logs**:
+
+```bash
+docker compose logs -f
+```
+
+## Configuration
+
+All configuration is via environment variables.
+
+### RTL-SDR Settings
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `RTL_SDR_DEVICE_INDEX` | `0` | RTL-SDR device index (if multiple dongles) |
+| `RTL_SDR_PPM` | `0` | Frequency correction in PPM |
+| `RTL_SDR_GAIN` | `auto` | RF gain in dB, or `auto` for automatic gain |
+| `NOAA_FREQ` | `162.550M` | NOAA Weather Radio frequency |
+
+### Icecast Settings
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `ICECAST_HOST` | `localhost` | Icecast server hostname/IP |
+| `ICECAST_PORT` | `8000` | Icecast server port |
+| `ICECAST_MOUNT` | `/noaa` | Icecast mount point |
+| `ICECAST_PASSWORD` | `hackme` | Icecast source password |
+| `ICECAST_SOURCE_PASSWORD` | *(falls back to `ICECAST_PASSWORD`)* | Override the source-user password if it differs from the admin password |
+
+### Home Assistant Settings
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `HA_URL` | `http://192.168.1.100:8123` | Home Assistant base URL |
+| `HA_TOKEN` | *(empty)* | Long-lived access token |
+| `HA_ENTITY_ID` | `sensor.noaa_weather_radio` | Sensor entity ID |
+
+### Advanced Settings
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `LAME_BITRATE` | `32` | MP3 bitrate in kbps (passed to ffmpeg's libmp3lame encoder) |
+| `SAMPLE_RATE` | `22050` | Audio sample rate in Hz |
+| `SIGNAL_CHECK_INTERVAL` | `10` | Seconds between signal quality checks |
+| `STATE_DIR` | `/app/state` | Directory for persisted alert state (mount a volume here) |
+| `DATA_DIR` | `/app/data` | Directory containing SAME lookup tables |
+
+## Home Assistant Sensor
+
+The service creates/updates a single sensor entity with:
+
+- **State**: The most recent alert event type (e.g., `"Tornado Warning"`) or `"No Active Alert"`.
+- **Attributes**:
+  - `event` — Full event description
+  - `event_code` — Raw 3-letter event code
+  - `originator` — Who issued the alert (e.g., `"National Weather Service"`)
+  - `originator_code` — Raw 3-letter originator code
+  - `locations` — List of affected counties/states in plain English
+  - `location_codes` — Raw FIPS codes
+  - `issued` — ISO 8601 timestamp
+  - `expires` — ISO 8601 expiration timestamp
+  - `purge_time` — Raw purge time value
+  - `callsign` — Station callsign
+  - `raw_same` — Original encoded SAME string
+  - `last_received` — Timestamp of last SAME message
+  - `signal_status` — Current signal quality (`good`, `noise`, `no_signal`, `unknown`)
+
+When no alert is active, the same attributes are present with empty/`None` values and the state is `"No Active Alert"`.
+
+### Home Assistant Automation Example
+
+```yaml
+automation:
+  - alias: "Weather Alert Notification"
+    trigger:
+      - platform: state
+        entity_id: sensor.noaa_weather_radio
+        not_to:
+          - "No Active Alert"
+          - "unavailable"
+          - "unknown"
+    action:
+      - service: notify.notify
+        data:
+          title: "NOAA Weather Alert"
+          message: >
+            {{ states('sensor.noaa_weather_radio') }}
+            for {{ state_attr('sensor.noaa_weather_radio', 'locations') | join(', ') }}.
+            Expires: {{ state_attr('sensor.noaa_weather_radio', 'expires') }}
+```
+
+## State Persistence
+
+Active alert state is written atomically to `${STATE_DIR}/last_alert.json` (default `/app/state/last_alert.json`). On startup, [scripts/same_handler.py](scripts/same_handler.py):
+
+1. Loads the persisted alert.
+2. If its `expires` timestamp has passed, clears it and pushes `"No Active Alert"` to HA.
+3. Otherwise, re-publishes the alert to HA so the sensor isn't briefly empty after a restart.
+
+Mount a volume at `/app/state` to keep this across container recreations. The supplied [docker-compose.yml](docker-compose.yml) does this with a named `alert-state` volume.
+
+While running, the handler also re-checks expiration once a minute and transitions the sensor to `"No Active Alert"` automatically when the active alert ages out — no need to wait for an EOM (`NNNN`) message.
+
+## Fault Tolerance
+
+### Process Supervision
+
+All pipeline components are supervised by [scripts/entrypoint.sh](scripts/entrypoint.sh). If the main pipeline (`rtl_fm | tee | multimon-ng | same_handler.py`) exits:
+- The failure is logged
+- The entire pipeline is torn down cleanly
+- A restart is attempted with exponential backoff (2s → 4s → 8s → ... → 5 minutes max)
+
+The `ffmpeg` Icecast encoder runs as a sibling process and is restarted independently if it dies — the SAME decoder keeps running in the meantime.
+
+### SDR Recovery
+
+- On startup, the SDR is probed with `rtl_eeprom` using exponential backoff until available.
+- If the SDR disconnects mid-operation, `rtl_fm` exits, the supervisor detects it, and retries.
+- Recovery is fully automatic — plug the dongle back in and the service resumes.
+
+### Icecast Resilience
+
+- If Icecast is unreachable on startup, the supervisor retries up to 10 times with backoff (capped at 30s) and then proceeds anyway — `ffmpeg` will keep retrying the connection itself.
+- If `ffmpeg` exits because Icecast went away, the supervisor restarts just the encoder.
+
+### Home Assistant Resilience
+
+- If HA is unreachable when an alert is decoded, the handler retries 5 times with exponential backoff.
+- Failures are logged but don't crash the pipeline.
+- Duplicate SAME headers (each transmission is sent 3 times) are suppressed within a 60-second window.
+
+### Signal Quality
+
+- The signal monitor analyzes audio RMS levels every `SIGNAL_CHECK_INTERVAL` seconds (default 10).
+- Reports `good`, `noise`, `no_signal`, or `unknown`.
+- Status is included in every HA sensor update.
+- The stream continues regardless of signal quality.
+
+## SAME Code Resolution
+
+All SAME codes are resolved to human-readable text at decode time:
+
+- **Event codes** → Full descriptions (e.g., `TOR` → `"Tornado Warning"`)
+- **Location codes** → County and state names (e.g., `029095` → `"Jackson County, Missouri"`); a leading non-zero digit becomes a `"Part of …"` prefix.
+- **Originator codes** → Full names (e.g., `WXR` → `"National Weather Service"`)
+- **Timestamps** → ISO 8601 format (UTC)
+- **Purge times** → Used to calculate expiration timestamps
+
+All lookup tables ([data/event_codes.json](data/event_codes.json), [data/originator_codes.json](data/originator_codes.json), [data/fips_codes.json](data/fips_codes.json)) are embedded in the Docker image at build time. No internet access is required.
+
+## Testing the Decoder
+
+A self-test script is included:
+
+```bash
+# Synthetic test: generate a SAME tone in-process and verify multimon-ng decodes it
+docker compose exec ha-weather-radio python3 /app/scripts/same_test.py
+
+# Live capture: requires the main pipeline to be stopped (the SDR is a single-consumer device)
+docker compose stop ha-weather-radio
+docker compose run --rm ha-weather-radio python3 /app/scripts/same_test.py --live 30
+```
+
+Required Weekly Tests (RWT) are broadcast on most NOAA channels and are an excellent live target.
+
+## Troubleshooting
+
+### No audio in Icecast
+
+- Check that the RTL-SDR dongle is connected: `docker compose logs | grep "RTL-SDR"`
+- Verify the frequency is correct for your location
+- Check Icecast server is running and reachable
+- Look for `[ffmpeg]` connection errors in the logs
+
+### No SAME alerts decoding
+
+- SAME alerts are relatively infrequent — the service may run for hours without one.
+- Check signal quality: `docker compose logs | grep signal_monitor`
+- Verify multimon-ng is producing output: `docker compose logs | grep multimon-ng`
+- Run the synthetic decode self-test (see [Testing the Decoder](#testing-the-decoder)).
+- Required Weekly Tests (RWT) happen every week and are good for verifying end-to-end decoding.
+
+### High CPU usage
+
+- The default settings (32 kbps CBR, mono, 22050 Hz) are optimized for low CPU.
+- If CPU is still high, check for repeated pipeline restarts in the logs.
+
+### SDR device not found
+
+- Ensure the dongle is plugged in before starting the container.
+- On the host, check `lsusb` for the RTL-SDR device.
+- The container uses `privileged: true` for USB access.
+- The image blacklists `dvb_usb_rtl28xxu` to prevent the kernel DVB driver from grabbing the device.
+- If using multiple SDR dongles, set `RTL_SDR_DEVICE_INDEX` accordingly.
+
+## License
+
+Released under the [MIT License](LICENSE).

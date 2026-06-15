@@ -1,0 +1,36 @@
+services:
+  ha-weather-radio:
+    build: .
+    container_name: ha-weather-radio
+    privileged: true
+    restart: always
+    environment:
+      # RTL-SDR settings
+      RTL_SDR_DEVICE_INDEX: "${RTL_SDR_DEVICE_INDEX:-0}"
+      RTL_SDR_PPM: "${RTL_SDR_PPM:-0}"
+      RTL_SDR_GAIN: "${RTL_SDR_GAIN:-auto}"
+
+      # NOAA frequency (find yours: https://www.weather.gov/nwr/station_listing)
+      NOAA_FREQ: "${NOAA_FREQ:-162.550M}"
+      # NOAA_FREQ: "162.425M"  # marine weather radio, but lower quality
+
+      # Icecast server connection
+      ICECAST_HOST: "${ICECAST_HOST:-192.168.1.100}"
+      ICECAST_PORT: "${ICECAST_PORT:-8000}"
+      ICECAST_MOUNT: "${ICECAST_MOUNT:-/noaa}"
+      ICECAST_PASSWORD: "${ICECAST_PASSWORD:-hackme}"
+
+      # Home Assistant
+      HA_URL: "${HA_URL:-http://192.168.1.100:8123}"
+      HA_TOKEN: "${HA_TOKEN:-}"
+      HA_ENTITY_ID: "${HA_ENTITY_ID:-sensor.noaa_weather_radio}"
+    volumes:
+      - alert-state:/app/state
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  alert-state:
