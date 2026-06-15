@@ -7,8 +7,8 @@ Two modes:
   2. Live capture (--live N): Records N seconds of live SDR audio and tests decoding.
 
 Usage:
-    docker compose exec ha-weather-radio python3 /app/scripts/same_test.py
-    docker compose exec ha-weather-radio python3 /app/scripts/same_test.py --live 30
+    docker compose exec ha-noaa_weather-radio python3 /app/scripts/same_test.py
+    docker compose exec ha-noaa_weather-radio python3 /app/scripts/same_test.py --live 30
 """
 
 import math
@@ -116,9 +116,9 @@ def run_live_test(duration):
 
     print(f"Capturing {duration}s of live audio from SDR device {device} @ {freq}...")
     print("NOTE: This requires the main pipeline to be stopped first:")
-    print("  docker compose exec ha-weather-radio kill -STOP $(pidof rtl_fm)")
+    print("  docker compose exec ha-noaa_weather-radio kill -STOP $(pidof rtl_fm)")
     print("  ... run this test ...")
-    print("  docker compose exec ha-weather-radio kill -CONT $(pidof rtl_fm)")
+    print("  docker compose exec ha-noaa_weather-radio kill -CONT $(pidof rtl_fm)")
     print("")
     print("Or stop the container, run rtl_fm manually, and pipe to this test.")
     print("Attempting capture anyway (will fail if SDR is in use)...\n")

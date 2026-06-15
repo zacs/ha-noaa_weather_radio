@@ -1,4 +1,4 @@
-# ha-weather-radio
+# ha-noaa_weather-radio
 
 Receives NOAA Weather Radio via an RTL-SDR USB dongle, streams the audio to an Icecast server, and decodes SAME (Specific Area Message Encoding) alert data, forwarding it as human-readable JSON to the Home Assistant REST API.
 
@@ -230,11 +230,11 @@ A self-test script is included:
 
 ```bash
 # Synthetic test: generate a SAME tone in-process and verify multimon-ng decodes it
-docker compose exec ha-weather-radio python3 /app/scripts/same_test.py
+docker compose exec ha-noaa_weather-radio python3 /app/scripts/same_test.py
 
 # Live capture: requires the main pipeline to be stopped (the SDR is a single-consumer device)
-docker compose stop ha-weather-radio
-docker compose run --rm ha-weather-radio python3 /app/scripts/same_test.py --live 30
+docker compose stop ha-noaa_weather-radio
+docker compose run --rm ha-noaa_weather-radio python3 /app/scripts/same_test.py --live 30
 ```
 
 Required Weekly Tests (RWT) are broadcast on most NOAA channels and are an excellent live target.
