@@ -109,11 +109,13 @@ HA_ENTITY_ID=sensor.noaa_weather_radio
 
 3. **Plug in the RTL-SDR USB dongle**.
 
-4. **Start the service** (pulls the published image; add `--build` to build from your checkout instead):
+4. **Start the service** (pulls the published image):
 
 ```bash
 docker compose up -d
 ```
+
+   To run your own build instead, add `build: .` to the service in [docker-compose.yml](docker-compose.yml) and use `docker compose up -d --build`.
 
 5. **Check logs**:
 

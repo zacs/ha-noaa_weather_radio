@@ -1,9 +1,6 @@
 services:
   ha-noaa_weather-radio:
-    # `docker compose up` pulls the published image; `docker compose build`
-    # (or `up --build`) builds it from this checkout instead.
     image: ghcr.io/zacs/ha-noaa_weather_radio:latest
-    build: .
     container_name: ha-noaa_weather-radio
     privileged: true
     restart: always
