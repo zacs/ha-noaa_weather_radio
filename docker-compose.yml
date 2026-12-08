@@ -1,12 +1,15 @@
 services:
   ha-noaa_weather-radio:
-    build: .
+    image: ghcr.io/zacs/ha-noaa_weather_radio:latest
     container_name: ha-noaa_weather-radio
     privileged: true
     restart: always
     environment:
-      # RTL-SDR settings
-      RTL_SDR_DEVICE_INDEX: "${RTL_SDR_DEVICE_INDEX:-0}"
+      # RTL-SDR settings. Prefer RTL_SDR_SERIAL: device indexes can shuffle when
+      # dongles are re-plugged. List serials with:
+      #   docker compose exec ha-noaa_weather-radio python3 /app/scripts/sdr_device.py list
+      RTL_SDR_SERIAL: "${RTL_SDR_SERIAL:-}"
+      RTL_SDR_DEVICE_INDEX: "${RTL_SDR_DEVICE_INDEX:-0}"  # used only when RTL_SDR_SERIAL is empty
       RTL_SDR_PPM: "${RTL_SDR_PPM:-0}"
       RTL_SDR_GAIN: "${RTL_SDR_GAIN:-auto}"
 
@@ -26,6 +29,10 @@ services:
       HA_ENTITY_ID: "${HA_ENTITY_ID:-sensor.noaa_weather_radio}"
     volumes:
       - alert-state:/app/state
+      # Live view of the host's USB device nodes. A privileged container's /dev
+      # is a snapshot taken at start, so without this a dongle that is unplugged
+      # or power-cycled (it comes back with a new device number) can't be reopened.
+      - /dev/bus/usb:/dev/bus/usb
     logging:
       driver: json-file
       options:

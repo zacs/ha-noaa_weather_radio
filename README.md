@@ -5,7 +5,7 @@ Receives NOAA Weather Radio via an RTL-SDR USB dongle, streams the audio to an I
 ## Requirements
 
 - An RTL-SDR USB dongle (any RTL2832U-based receiver).
-- A host that can pass the USB device through to Docker (Linux is simplest; the container runs `privileged` for USB access).
+- A host that can pass the USB device through to Docker (Linux is simplest; the container runs `privileged` for USB access and bind-mounts `/dev/bus/usb` so it can reconnect to a dongle that was unplugged or power-cycled).
 - Docker with the Compose plugin (`docker compose`).
 - An Icecast server to receive the audio stream (optional — the SAME decoder works without it).
 - A Home Assistant instance with a long-lived access token (optional — used for the alert sensor).
@@ -19,9 +19,9 @@ RTL-SDR USB Dongle
     rtl_fm (FM demodulation, raw PCM output)
        │
        ▼
-     tee ──┬──▶ FIFO ──▶ signal_monitor.sh   (audio RMS analysis)
+     tee ──┬──▶ FIFO ──▶ signal_monitor.sh   (audio RMS analysis + audio heartbeat)
            │
-           ├──▶ FIFO ──▶ ffmpeg (libmp3lame) ──▶ Icecast Server
+           ├──▶ FIFO ──▶ icecast_relay.py ──▶ ffmpeg (libmp3lame) ──▶ Icecast Server
            │
            └──▶ stdout ──▶ multimon-ng (SAME/EAS) ──▶ same_handler.py ──▶ Home Assistant API
 ```
@@ -39,9 +39,49 @@ RTL-SDR USB Dongle
 | Audio Encoding & Streaming | `ffmpeg` (libmp3lame) | Encodes raw PCM to MP3 and pushes to Icecast in one process |
 | SAME Decoding | `multimon-ng` | Decodes SAME/EAS digital headers from audio |
 | Alert Processing | `same_handler.py` | Parses SAME codes, resolves to human-readable text, sends to HA, persists state |
-| Signal Monitoring | `signal_monitor.sh` | Monitors audio RMS levels for signal quality |
-| Process Supervisor | `entrypoint.sh` | Manages all processes with restart/backoff |
+| Icecast Isolation | `icecast_relay.py` | Feeds ffmpeg without ever blocking the decoder; restarts ffmpeg if Icecast goes away |
+| Signal Monitoring | `signal_monitor.sh` | Monitors audio RMS levels for signal quality; heartbeat for the stall watchdog |
+| SDR Selection | `sdr_device.py` | Finds the dongle by serial (or index), checks it can really be opened, lists serials |
+| Process Supervisor | `entrypoint.sh` | Manages all processes with restart/backoff and a stall watchdog |
 | Decode Self-Test | `same_test.py` | Synthetic and live SAME decode verification |
+
+## Docker Image
+
+A multi-arch image (x86-64, 64-bit ARM, and 32-bit ARM such as Raspberry Pi OS) is published to GitHub Container Registry, so you don't need to clone or build anything. Reference it from your own compose file:
+
+```yaml
+services:
+  ha-noaa_weather-radio:
+    image: ghcr.io/zacs/ha-noaa_weather_radio:latest
+    container_name: ha-noaa_weather-radio
+    privileged: true
+    restart: always
+    environment:
+      RTL_SDR_SERIAL: "NOAA"            # see "Selecting the SDR by Serial Number"
+      NOAA_FREQ: "162.550M"
+      ICECAST_HOST: "192.168.1.100"
+      ICECAST_PORT: "8000"
+      ICECAST_MOUNT: "/noaa"
+      ICECAST_PASSWORD: "your_icecast_source_password"
+      HA_URL: "http://192.168.1.100:8123"
+      HA_TOKEN: "your_long_lived_access_token"
+      HA_ENTITY_ID: "sensor.noaa_weather_radio"
+    volumes:
+      - alert-state:/app/state
+      - /dev/bus/usb:/dev/bus/usb       # lets it reconnect after the dongle is re-plugged
+
+volumes:
+  alert-state:
+```
+
+| Tag | Contents |
+|-----|----------|
+| `latest` | Newest commit on `main` |
+| `sha-<commit>` | One exact commit (e.g. `sha-1a2b3c4`), for pinning |
+| `1.2.3`, `1.2`, `1` | Releases, published when a `v1.2.3` git tag is pushed |
+| `<branch>` | Newest commit on another branch (`/` becomes `-`) |
+
+To update: `docker compose pull && docker compose up -d`.
 
 ## Quick Start
 
@@ -54,6 +94,7 @@ cp .env.example .env
 ```
 
 ```bash
+RTL_SDR_SERIAL=               # optional, see "Selecting the SDR by Serial Number"
 NOAA_FREQ=162.550M
 ICECAST_HOST=192.168.1.100
 ICECAST_PORT=8000
@@ -68,11 +109,13 @@ HA_ENTITY_ID=sensor.noaa_weather_radio
 
 3. **Plug in the RTL-SDR USB dongle**.
 
-4. **Start the service**:
+4. **Start the service** (pulls the published image):
 
 ```bash
 docker compose up -d
 ```
+
+   To run your own build instead, add `build: .` to the service in [docker-compose.yml](docker-compose.yml) and use `docker compose up -d --build`.
 
 5. **Check logs**:
 
@@ -88,7 +131,8 @@ All configuration is via environment variables.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `RTL_SDR_DEVICE_INDEX` | `0` | RTL-SDR device index (if multiple dongles) |
+| `RTL_SDR_SERIAL` | *(empty)* | Serial number of the RTL-SDR to use. Recommended; takes precedence over `RTL_SDR_DEVICE_INDEX` |
+| `RTL_SDR_DEVICE_INDEX` | `0` | RTL-SDR device index, used only when `RTL_SDR_SERIAL` is empty. Indexes can change when dongles are re-plugged |
 | `RTL_SDR_PPM` | `0` | Frequency correction in PPM |
 | `RTL_SDR_GAIN` | `auto` | RF gain in dB, or `auto` for automatic gain |
 | `NOAA_FREQ` | `162.550M` | NOAA Weather Radio frequency |
@@ -118,8 +162,38 @@ All configuration is via environment variables.
 | `LAME_BITRATE` | `32` | MP3 bitrate in kbps (passed to ffmpeg's libmp3lame encoder) |
 | `SAMPLE_RATE` | `22050` | Audio sample rate in Hz |
 | `SIGNAL_CHECK_INTERVAL` | `10` | Seconds between signal quality checks |
+| `SDR_STALL_TIMEOUT` | `30` | Restart the pipeline if no audio arrives from `rtl_fm` for this many seconds (minimum 10) |
 | `STATE_DIR` | `/app/state` | Directory for persisted alert state (mount a volume here) |
 | `DATA_DIR` | `/app/data` | Directory containing SAME lookup tables |
+
+### Selecting the SDR by Serial Number
+
+Device indexes depend on USB enumeration order, so they can shuffle when dongles are re-plugged or a hub is power-cycled. A serial number always picks the same dongle. List the dongles and their serials (this works while the service is running):
+
+```bash
+docker compose exec ha-noaa_weather-radio python3 /app/scripts/sdr_device.py list
+```
+
+```
+Found 2 RTL-SDR device(s):
+
+  index  serial               manufacturer     product
+  0      00000001             Realtek          RTL2838UHIDIR
+  1      NOAA                 RTLSDRBlog       Blog V4
+```
+
+Then set `RTL_SDR_SERIAL` (for example `RTL_SDR_SERIAL=NOAA` in `.env`) and run `docker compose up -d`.
+
+Many dongles ship with the same serial (often `00000001`). To give one a unique serial, stop the service, write the new serial to the dongle's EEPROM, then unplug and re-plug it:
+
+```bash
+docker compose stop ha-noaa_weather-radio
+docker compose run --rm ha-noaa_weather-radio rtl_eeprom -d 0 -s NOAA   # -d is the index from the list above
+# unplug and re-plug the dongle, then:
+docker compose up -d
+```
+
+`sdr_device.py` matches serials exactly, so a numeric serial such as `00000001` is never mistaken for a device index.
 
 ## Home Assistant Sensor
 
@@ -181,23 +255,22 @@ While running, the handler also re-checks expiration once a minute and transitio
 
 ### Process Supervision
 
-All pipeline components are supervised by [scripts/entrypoint.sh](scripts/entrypoint.sh). If the main pipeline (`rtl_fm | tee | multimon-ng | same_handler.py`) exits:
+All pipeline components are supervised by [scripts/entrypoint.sh](scripts/entrypoint.sh). The whole pipeline (`rtl_fm`, `tee`, `multimon-ng`, `same_handler.py`, the signal monitor and the Icecast relay) runs in its own process group, so it is always started and stopped as one unit and never leaves a stray `rtl_fm` holding the dongle. If any part of it exits, or no audio arrives for `SDR_STALL_TIMEOUT` seconds:
 - The failure is logged
-- The entire pipeline is torn down cleanly
-- A restart is attempted with exponential backoff (2s → 4s → 8s → ... → 5 minutes max)
-
-The `ffmpeg` Icecast encoder runs as a sibling process and is restarted independently if it dies — the SAME decoder keeps running in the meantime.
+- The entire pipeline is torn down (processes that ignore `SIGTERM` are killed after 5s)
+- A restart is attempted with exponential backoff (2s → 4s → 8s → ... → 60s max). The backoff resets once the pipeline has run healthily for a minute.
 
 ### SDR Recovery
 
-- On startup, the SDR is probed with `rtl_eeprom` using exponential backoff until available.
-- If the SDR disconnects mid-operation, `rtl_fm` exits, the supervisor detects it, and retries.
-- Recovery is fully automatic — plug the dongle back in and the service resumes.
+- Before starting `rtl_fm`, [scripts/sdr_device.py](scripts/sdr_device.py) finds the configured dongle (by `RTL_SDR_SERIAL`, or by `RTL_SDR_DEVICE_INDEX`) and confirms it can actually be opened. While the dongle is missing or can't be opened, it is checked again every few seconds (at most 15s apart), and the reason is logged.
+- When the USB device disappears, `rtl_fm` hangs instead of exiting. The stall watchdog notices that audio has stopped and restarts the pipeline, which then waits for the dongle to come back.
+- When it comes back, the dongle has a new USB device number and therefore a new node under `/dev/bus/usb`. A privileged container's `/dev` is a snapshot taken when the container started, so [docker-compose.yml](docker-compose.yml) bind-mounts the host's `/dev/bus/usb` to keep it live. Without that mount, the service creates the missing node itself, which needs `privileged: true`.
+- Recovery is fully automatic: plug the dongle back in (or power the hub back up) and the service resumes, usually within 15 seconds.
 
 ### Icecast Resilience
 
-- If Icecast is unreachable on startup, the supervisor retries up to 10 times with backoff (capped at 30s) and then proceeds anyway — `ffmpeg` will keep retrying the connection itself.
-- If `ffmpeg` exits because Icecast went away, the supervisor restarts just the encoder.
+- Icecast is optional and can come and go: [scripts/icecast_relay.py](scripts/icecast_relay.py) always keeps reading its share of the audio, so a missing, restarting or slow Icecast server never stalls SAME decoding.
+- If `ffmpeg` exits (Icecast unreachable, restarted, wrong password) or stops accepting audio for 30s, the relay discards audio and restarts `ffmpeg` with backoff (2s → 60s max). The rest of the pipeline keeps running.
 
 ### Home Assistant Resilience
 
@@ -263,11 +336,13 @@ Required Weekly Tests (RWT) are broadcast on most NOAA channels and are an excel
 
 ### SDR device not found
 
-- Ensure the dongle is plugged in before starting the container.
+- The supervisor logs why it is waiting: `docker compose logs | grep supervisor`.
+- List what the container can see: `docker compose exec ha-noaa_weather-radio python3 /app/scripts/sdr_device.py list`.
 - On the host, check `lsusb` for the RTL-SDR device.
-- The container uses `privileged: true` for USB access.
-- The image blacklists `dvb_usb_rtl28xxu` to prevent the kernel DVB driver from grabbing the device.
-- If using multiple SDR dongles, set `RTL_SDR_DEVICE_INDEX` accordingly.
+- The container uses `privileged: true` for USB access, and needs the `/dev/bus/usb` bind mount from [docker-compose.yml](docker-compose.yml) to reconnect after the dongle is unplugged or power-cycled.
+- "device busy" means another program (or another container) has the dongle open.
+- The kernel DVB driver (`dvb_usb_rtl28xxu`) can grab the device. Blacklist it **on the host** (`echo 'blacklist dvb_usb_rtl28xxu' | sudo tee /etc/modprobe.d/blacklist-rtlsdr.conf`) if `rtl_fm` reports that the kernel driver is active.
+- If using multiple SDR dongles, set `RTL_SDR_SERIAL` (see [Selecting the SDR by Serial Number](#selecting-the-sdr-by-serial-number)).
 
 ## License
 

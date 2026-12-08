@@ -109,7 +109,17 @@ def run_live_test(duration):
     # Simplest approach: stop the pipeline, capture, restart.
     # But that's disruptive. Instead, let's use a different approach:
     # Write a raw capture directly using the SDR.
-    device = os.environ.get("RTL_SDR_DEVICE_INDEX", "0")
+    from sdr_device import READY, find_configured_device
+
+    # Honors RTL_SDR_SERIAL (or RTL_SDR_DEVICE_INDEX), same as the service.
+    status, sdr, messages = find_configured_device()
+    for message in messages:
+        print(message)
+    if status != READY:
+        print("FAIL — the configured RTL-SDR is not available "
+              "(if the service is running, stop it first: docker compose stop)")
+        return False
+    device = str(sdr.index)
     freq = os.environ.get("NOAA_FREQ", "162.550M")
     ppm = os.environ.get("RTL_SDR_PPM", "0")
     gain = os.environ.get("RTL_SDR_GAIN", "auto")
