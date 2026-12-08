@@ -45,6 +45,44 @@ RTL-SDR USB Dongle
 | Process Supervisor | `entrypoint.sh` | Manages all processes with restart/backoff and a stall watchdog |
 | Decode Self-Test | `same_test.py` | Synthetic and live SAME decode verification |
 
+## Docker Image
+
+A multi-arch image (x86-64, 64-bit ARM, and 32-bit ARM such as Raspberry Pi OS) is published to GitHub Container Registry, so you don't need to clone or build anything. Reference it from your own compose file:
+
+```yaml
+services:
+  ha-noaa_weather-radio:
+    image: ghcr.io/zacs/ha-noaa_weather_radio:latest
+    container_name: ha-noaa_weather-radio
+    privileged: true
+    restart: always
+    environment:
+      RTL_SDR_SERIAL: "NOAA"            # see "Selecting the SDR by Serial Number"
+      NOAA_FREQ: "162.550M"
+      ICECAST_HOST: "192.168.1.100"
+      ICECAST_PORT: "8000"
+      ICECAST_MOUNT: "/noaa"
+      ICECAST_PASSWORD: "your_icecast_source_password"
+      HA_URL: "http://192.168.1.100:8123"
+      HA_TOKEN: "your_long_lived_access_token"
+      HA_ENTITY_ID: "sensor.noaa_weather_radio"
+    volumes:
+      - alert-state:/app/state
+      - /dev/bus/usb:/dev/bus/usb       # lets it reconnect after the dongle is re-plugged
+
+volumes:
+  alert-state:
+```
+
+| Tag | Contents |
+|-----|----------|
+| `latest` | Newest commit on `main` |
+| `sha-<commit>` | One exact commit (e.g. `sha-1a2b3c4`), for pinning |
+| `1.2.3`, `1.2`, `1` | Releases, published when a `v1.2.3` git tag is pushed |
+| `<branch>` | Newest commit on another branch (`/` becomes `-`) |
+
+To update: `docker compose pull && docker compose up -d`.
+
 ## Quick Start
 
 1. **Find your NOAA frequency**: Look up your local NOAA Weather Radio station at [weather.gov/nwr/station_listing](https://www.weather.gov/nwr/station_listing).
@@ -71,7 +109,7 @@ HA_ENTITY_ID=sensor.noaa_weather_radio
 
 3. **Plug in the RTL-SDR USB dongle**.
 
-4. **Start the service**:
+4. **Start the service** (pulls the published image; add `--build` to build from your checkout instead):
 
 ```bash
 docker compose up -d
