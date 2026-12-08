@@ -53,7 +53,35 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
 
-      - uses: docker/build-push-action@v6
+      # Smoke-test an x86-64 build before anything is pushed.
+      - name: Build test image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: noaa-test
+          cache-from: type=gha
+
+      - name: Smoke test
+        run: |
+          # SAME decoding: synthetic header through multimon-ng
+          docker run --rm noaa-test python3 /app/scripts/same_test.py
+
+          # librtlsdr loads; with no dongle on the runner, expect "not found" (exit 1)
+          rc=0; docker run --rm noaa-test python3 /app/scripts/sdr_device.py resolve || rc=$?
+          test "$rc" -eq 1
+
+          # The supervisor starts, waits for the dongle, and stops promptly
+          docker run -d --name smoke --privileged noaa-test
+          sleep 10
+          docker logs smoke 2>&1 | tee smoke.log
+          grep -q "Waiting for the RTL-SDR" smoke.log
+          start=$(date +%s); docker stop smoke; stop_secs=$(( $(date +%s) - start ))
+          docker logs smoke 2>&1 | grep -q "Service Stopped"
+          echo "docker stop took ${stop_secs}s"; test "$stop_secs" -lt 5
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
         with:
           context: .
           platforms: linux/amd64,linux/arm64,linux/arm/v7
