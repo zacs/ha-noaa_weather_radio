@@ -8,7 +8,7 @@ Receives NOAA Weather Radio via an RTL-SDR USB dongle, streams the audio to an I
 - A host that can pass the USB device through to Docker (Linux is simplest; the container runs `privileged` for USB access and bind-mounts `/dev/bus/usb` so it can reconnect to a dongle that was unplugged or power-cycled).
 - Docker with the Compose plugin (`docker compose`).
 - An Icecast server to receive the audio stream (optional — the SAME decoder works without it).
-- A Home Assistant instance with a long-lived access token (optional — used for the alert sensor).
+- A Home Assistant instance with a long-lived access token (optional — used to send alerts).
 
 ## Architecture
 
@@ -29,7 +29,7 @@ RTL-SDR USB Dongle
 ### Two Outputs
 
 1. **Audio stream → Icecast**: Continuous NOAA Weather Radio audio as MP3 (32 kbps CBR mono, with lowpass filtering to tame hiss).
-2. **SAME alerts → Home Assistant**: Decoded SAME alert data sent as a single sensor entity with rich attributes. Alert state is persisted to disk so it survives container restarts.
+2. **SAME alerts → Home Assistant**: Every decoded SAME message, weekly tests included, is fired as a `noaa_weather_radio` event carrying the decoded details.
 
 ### Components
 
@@ -38,7 +38,7 @@ RTL-SDR USB Dongle
 | FM Demodulation | `rtl_fm` | Receives and demodulates NOAA WB radio signal |
 | Audio Encoding & Streaming | `ffmpeg` (libmp3lame) | Encodes raw PCM to MP3 and pushes to Icecast in one process |
 | SAME Decoding | `multimon-ng` | Decodes SAME/EAS digital headers from audio |
-| Alert Processing | `same_handler.py` | Parses SAME codes, resolves to human-readable text, sends to HA, persists state |
+| Alert Processing | `same_handler.py` | Parses SAME codes, resolves to human-readable text, fires HA events |
 | Icecast Isolation | `icecast_relay.py` | Feeds ffmpeg without ever blocking the decoder; restarts ffmpeg if Icecast goes away |
 | Signal Monitoring | `signal_monitor.sh` | Monitors audio RMS levels for signal quality; heartbeat for the stall watchdog |
 | SDR Selection | `sdr_device.py` | Finds the dongle by serial (or index), checks it can really be opened, lists serials |
@@ -65,13 +65,8 @@ services:
       ICECAST_PASSWORD: "your_icecast_source_password"
       HA_URL: "http://192.168.1.100:8123"
       HA_TOKEN: "your_long_lived_access_token"
-      HA_ENTITY_ID: "sensor.noaa_weather_radio"
     volumes:
-      - alert-state:/app/state
       - /dev/bus/usb:/dev/bus/usb       # lets it reconnect after the dongle is re-plugged
-
-volumes:
-  alert-state:
 ```
 
 | Tag | Contents |
@@ -102,7 +97,6 @@ ICECAST_MOUNT=/noaa
 ICECAST_PASSWORD=your_icecast_source_password
 HA_URL=http://192.168.1.100:8123
 HA_TOKEN=your_long_lived_access_token
-HA_ENTITY_ID=sensor.noaa_weather_radio
 ```
 
    You can also set these values directly in [docker-compose.yml](docker-compose.yml) if you prefer.
@@ -153,7 +147,6 @@ All configuration is via environment variables.
 |----------|---------|-------------|
 | `HA_URL` | `http://192.168.1.100:8123` | Home Assistant base URL |
 | `HA_TOKEN` | *(empty)* | Long-lived access token |
-| `HA_ENTITY_ID` | `sensor.noaa_weather_radio` | Sensor entity ID |
 
 ### Advanced Settings
 
@@ -163,7 +156,6 @@ All configuration is via environment variables.
 | `SAMPLE_RATE` | `22050` | Audio sample rate in Hz |
 | `SIGNAL_CHECK_INTERVAL` | `10` | Seconds between signal quality checks |
 | `SDR_STALL_TIMEOUT` | `30` | Restart the pipeline if no audio arrives from `rtl_fm` for this many seconds (minimum 10) |
-| `STATE_DIR` | `/app/state` | Directory for persisted alert state (mount a volume here) |
 | `DATA_DIR` | `/app/data` | Directory containing SAME lookup tables |
 
 ### Selecting the SDR by Serial Number
@@ -195,61 +187,112 @@ docker compose up -d
 
 `sdr_device.py` matches serials exactly, so a numeric serial such as `00000001` is never mistaken for a device index.
 
-## Home Assistant Sensor
+## Home Assistant Events
 
-The service creates/updates a single sensor entity with:
+Every decoded SAME message is fired as a Home Assistant event of type `noaa_weather_radio`. Tests are included: Required Weekly Tests (`RWT`) arrive like any alert, so the last one tells you the receiver is alive. The request is:
 
-- **State**: The most recent alert event type (e.g., `"Tornado Warning"`) or `"No Active Alert"`.
-- **Attributes**:
-  - `event` — Full event description
-  - `event_code` — Raw 3-letter event code
-  - `originator` — Who issued the alert (e.g., `"National Weather Service"`)
-  - `originator_code` — Raw 3-letter originator code
-  - `locations` — List of affected counties/states in plain English
-  - `location_codes` — Raw FIPS codes
-  - `issued` — ISO 8601 timestamp
-  - `expires` — ISO 8601 expiration timestamp
-  - `purge_time` — Raw purge time value
-  - `callsign` — Station callsign
-  - `raw_same` — Original encoded SAME string
-  - `last_received` — Timestamp of last SAME message
-  - `signal_status` — Current signal quality (`good`, `noise`, `no_signal`, `unknown`)
+```
+POST {HA_URL}/api/events/noaa_weather_radio
+Authorization: Bearer {HA_TOKEN}
+Content-Type: application/json
+```
 
-When no alert is active, the same attributes are present with empty/`None` values and the state is `"No Active Alert"`.
+Home Assistant answers `200` with `{"message": "Event noaa_weather_radio fired."}`. Each SAME header is broadcast three times, so repeats within 60 seconds are sent once. Nothing is sent at startup, on End-of-Message (`NNNN`), or when an alert expires.
 
-### Home Assistant Automation Example
+The event data is:
+
+```json
+{
+  "state": "Severe Thunderstorm Warning",
+  "attributes": {
+    "event": "Severe Thunderstorm Warning",
+    "event_code": "SVR",
+    "originator": "National Weather Service",
+    "originator_code": "WXR",
+    "locations": ["Jackson County, Missouri"],
+    "location_codes": ["029095"],
+    "issued": "2026-04-15T18:00:00+00:00",
+    "expires": "2026-04-15T18:45:00+00:00",
+    "purge_time": "0045",
+    "callsign": "KEAX/NWS",
+    "raw_same": "ZCZC-WXR-SVR-029095+0045-1051800-KEAX/NWS-",
+    "last_received": "2026-04-15T18:00:04.512345+00:00",
+    "signal_status": "good",
+    "friendly_name": "NOAA Weather Radio",
+    "icon": "mdi:weather-hurricane"
+  }
+}
+```
+
+- `state` — the event name (always under 255 characters)
+- `raw_same` — the full SAME header. It is different for every message, so a change in it means a new message.
+- `event` / `event_code` — the event name and its 3-letter SAME code (`SVR`, `TOR`, `RWT`, …)
+- `originator` / `originator_code` — who issued it
+- `locations` / `location_codes` — place names and their 6-digit `PSSCCC` codes
+- `issued` / `expires` — ISO 8601 timestamps; `purge_time` is the raw `HHMM` duration
+- `callsign` — the transmitter's call sign
+- `last_received` — when this container decoded it
+- `signal_status` — signal quality at that moment (`good`, `noise`, `no_signal`, `unknown`)
+
+### Example: a sensor that holds the last message
+
+A trigger-based template sensor turns the events into `sensor.noaa_weather_radio`:
+
+```yaml
+template:
+  - trigger:
+      - trigger: event
+        event_type: noaa_weather_radio
+    sensor:
+      - name: "NOAA Weather Radio"
+        unique_id: noaa_weather_radio
+        icon: mdi:weather-hurricane
+        state: "{{ trigger.event.data.state }}"
+        attributes:
+          raw_same: "{{ trigger.event.data.attributes.raw_same }}"
+          event: "{{ trigger.event.data.attributes.event }}"
+          event_code: "{{ trigger.event.data.attributes.event_code }}"
+          expires: "{{ trigger.event.data.attributes.expires }}"
+          location_codes: "{{ trigger.event.data.attributes.location_codes }}"
+          locations: "{{ trigger.event.data.attributes.locations }}"
+          callsign: "{{ trigger.event.data.attributes.callsign }}"
+```
+
+### Example: notify on local alerts
 
 ```yaml
 automation:
   - alias: "Weather Alert Notification"
-    trigger:
-      - platform: state
-        entity_id: sensor.noaa_weather_radio
-        not_to:
-          - "No Active Alert"
-          - "unavailable"
-          - "unknown"
-    action:
-      - service: notify.notify
+    triggers:
+      - trigger: event
+        event_type: noaa_weather_radio
+    variables:
+      alert: "{{ trigger.event.data.attributes }}"
+      my_codes: ["029095", "029101"]   # your PSSCCC location codes
+    conditions:
+      - condition: template
+        value_template: >
+          {{ alert.event_code not in ['RWT', 'RMT']
+             and alert.location_codes | select('in', my_codes) | list | count > 0 }}
+    actions:
+      - action: notify.notify
         data:
           title: "NOAA Weather Alert"
           message: >
-            {{ states('sensor.noaa_weather_radio') }}
-            for {{ state_attr('sensor.noaa_weather_radio', 'locations') | join(', ') }}.
-            Expires: {{ state_attr('sensor.noaa_weather_radio', 'expires') }}
+            {{ alert.event }} for {{ alert.locations | join(', ') }}.
+            Expires: {{ alert.expires }}
 ```
 
-## State Persistence
+### Sending a test event
 
-Active alert state is written atomically to `${STATE_DIR}/last_alert.json` (default `/app/state/last_alert.json`). On startup, [scripts/same_handler.py](scripts/same_handler.py):
+To check your Home Assistant side without waiting for a broadcast, feed the handler a made-up SAME header. It fires a real event with the container's `HA_URL` and `HA_TOKEN`, decoded exactly like a broadcast. The header's time comes from the clock, so `raw_same` is new on each run. Use a location outside your area, so that your alert automations ignore it; here it is `041051` (Multnomah County, Oregon):
 
-1. Loads the persisted alert.
-2. If its `expires` timestamp has passed, clears it and pushes `"No Active Alert"` to HA.
-3. Otherwise, re-publishes the alert to HA so the sensor isn't briefly empty after a restart.
+```bash
+docker compose exec ha-noaa_weather-radio sh -c \
+  'echo "EAS: ZCZC-WXR-DMO-041051+0600-$(date -u +%j%H%M)-TESTONLY-" | python3 /app/scripts/same_handler.py'
+```
 
-Mount a volume at `/app/state` to keep this across container recreations. The supplied [docker-compose.yml](docker-compose.yml) does this with a named `alert-state` volume.
-
-While running, the handler also re-checks expiration once a minute and transitions the sensor to `"No Active Alert"` automatically when the active alert ages out — no need to wait for an EOM (`NNNN`) message.
+Its output should include `HA event fired: state=Demo/Practice Warning … (Event noaa_weather_radio fired.)`.
 
 ## Fault Tolerance
 
@@ -274,7 +317,7 @@ All pipeline components are supervised by [scripts/entrypoint.sh](scripts/entryp
 
 ### Home Assistant Resilience
 
-- If HA is unreachable when an alert is decoded, the handler retries 5 times with exponential backoff.
+- If HA is unreachable when a message is decoded, the handler retries 5 times with exponential backoff (about 30 seconds in all). If every try fails, that message is logged and dropped; it is not sent again later.
 - Failures are logged but don't crash the pipeline.
 - Duplicate SAME headers (each transmission is sent 3 times) are suppressed within a 60-second window.
 
@@ -282,7 +325,7 @@ All pipeline components are supervised by [scripts/entrypoint.sh](scripts/entryp
 
 - The signal monitor analyzes audio RMS levels every `SIGNAL_CHECK_INTERVAL` seconds (default 10).
 - Reports `good`, `noise`, `no_signal`, or `unknown`.
-- Status is included in every HA sensor update.
+- Status is included in every HA event (`signal_status`).
 - The stream continues regardless of signal quality.
 
 ## SAME Code Resolution
