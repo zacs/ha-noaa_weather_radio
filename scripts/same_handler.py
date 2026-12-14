@@ -3,8 +3,8 @@
 SAME Alert Handler for NOAA Weather Radio.
 
 Reads multimon-ng output from stdin, parses SAME/EAS messages,
-resolves all codes to human-readable text, and sends alerts
-to Home Assistant via its REST API.
+resolves all codes to human-readable text, and fires each message
+as a `noaa_weather_radio` event in Home Assistant via its REST API.
 
 Also monitors signal quality by analyzing audio level data
 written to a shared file by the signal monitor.
@@ -27,11 +27,14 @@ from urllib.error import URLError, HTTPError
 
 HA_URL = os.environ.get("HA_URL", "http://192.168.1.100:8123")
 HA_TOKEN = os.environ.get("HA_TOKEN", "")
-HA_ENTITY_ID = os.environ.get("HA_ENTITY_ID", "sensor.noaa_weather_radio")
 DATA_DIR = os.environ.get("DATA_DIR", "/app/data")
-STATE_DIR = os.environ.get("STATE_DIR", "/app/state")
 SIGNAL_STATUS_FILE = os.environ.get("SIGNAL_STATUS_FILE", "/tmp/signal_status")
-ALERT_STATE_FILE = os.path.join(STATE_DIR, "last_alert.json")
+
+# Every decoded SAME message is fired as this Home Assistant event type.
+HA_EVENT_TYPE = "noaa_weather_radio"
+HA_EVENT_URL = f"{HA_URL.rstrip('/')}/api/events/{HA_EVENT_TYPE}"
+# Home Assistant wants the "state" string kept under 255 characters.
+MAX_STATE_LEN = 254
 
 # Retry config for HA API calls
 HA_MAX_RETRIES = 5
@@ -212,16 +215,27 @@ def read_signal_status():
 # ---------------------------------------------------------------------------
 
 
-def send_to_ha(state, attributes):
-    """Send sensor state to Home Assistant REST API with retries."""
+def response_message(body):
+    """The "message" from a Home Assistant JSON reply, else the raw body."""
+    try:
+        return json.loads(body)["message"]
+    except (ValueError, KeyError, TypeError):
+        return body.strip()
+
+
+def fire_ha_event(state, attributes):
+    """Fire a noaa_weather_radio event in Home Assistant, with retries.
+
+    The event data is {"state": ..., "attributes": {...}}. Home Assistant
+    treats a new attributes["raw_same"] as a new message.
+    """
     if not HA_URL or not HA_TOKEN:
-        log.warning("HA_URL or HA_TOKEN not configured, skipping HA update")
+        log.warning("HA_URL or HA_TOKEN not configured, not firing HA event")
         return False
 
-    url = f"{HA_URL.rstrip('/')}/api/states/{HA_ENTITY_ID}"
     payload = json.dumps(
         {
-            "state": state,
+            "state": state[:MAX_STATE_LEN],
             "attributes": {
                 "friendly_name": "NOAA Weather Radio",
                 "icon": "mdi:weather-hurricane",
@@ -237,15 +251,17 @@ def send_to_ha(state, attributes):
 
     for attempt in range(HA_MAX_RETRIES):
         try:
-            req = Request(url, data=payload, headers=headers, method="POST")
+            req = Request(HA_EVENT_URL, data=payload, headers=headers, method="POST")
             with urlopen(req, timeout=10) as resp:
-                if resp.status in (200, 201):
-                    log.info("HA sensor updated: state=%s", state)
+                reply = response_message(resp.read(4096).decode("utf-8", "replace"))
+                if resp.status == 200:
+                    log.info("HA event fired: state=%s raw_same=%s (%s)",
+                             state, attributes.get("raw_same"), reply)
                     return True
-                else:
-                    log.warning("HA API returned status %d", resp.status)
+                log.warning("HA API returned status %d: %s", resp.status, reply)
         except HTTPError as e:
-            log.error("HA API HTTP error: %s %s", e.code, e.reason)
+            body = e.read(4096).decode("utf-8", "replace") if e.fp else ""
+            log.error("HA API HTTP error: %s %s %s", e.code, e.reason, response_message(body))
         except URLError as e:
             log.error("HA API connection error: %s", e.reason)
         except Exception as e:
@@ -256,12 +272,13 @@ def send_to_ha(state, attributes):
             log.info("Retrying HA API in %ds (attempt %d/%d)", wait, attempt + 2, HA_MAX_RETRIES)
             time.sleep(wait)
 
-    log.error("Failed to update HA sensor after %d attempts", HA_MAX_RETRIES)
+    log.error("Failed to fire HA event after %d attempts; message dropped: %s",
+              HA_MAX_RETRIES, attributes.get("raw_same"))
     return False
 
 
 def send_alert(alert_data):
-    """Send a decoded SAME alert to Home Assistant and persist to disk."""
+    """Fire a decoded SAME message (tests included) as a Home Assistant event."""
     state = alert_data["event"]
     attributes = {
         "event": alert_data["event"],
@@ -278,78 +295,7 @@ def send_alert(alert_data):
         "last_received": datetime.now(timezone.utc).isoformat(),
         "signal_status": read_signal_status(),
     }
-    save_alert_state(state, attributes)
-    return send_to_ha(state, attributes)
-
-
-def send_idle_status():
-    """Send idle/no-alert status to Home Assistant and clear persisted state."""
-    attributes = {
-        "event": "None",
-        "originator": "None",
-        "locations": [],
-        "issued": None,
-        "expires": None,
-        "raw_same": None,
-        "last_received": None,
-        "signal_status": read_signal_status(),
-    }
-    clear_alert_state()
-    return send_to_ha("No Active Alert", attributes)
-
-
-# ---------------------------------------------------------------------------
-# Alert state persistence
-# ---------------------------------------------------------------------------
-
-
-def save_alert_state(state, attributes):
-    """Persist alert state to disk so it survives restarts."""
-    try:
-        os.makedirs(STATE_DIR, exist_ok=True)
-        data = {"state": state, "attributes": attributes}
-        tmp = ALERT_STATE_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f)
-        os.replace(tmp, ALERT_STATE_FILE)
-        log.info("Alert state persisted to disk")
-    except Exception as e:
-        log.error("Failed to save alert state: %s", e)
-
-
-def clear_alert_state():
-    """Remove persisted alert state."""
-    try:
-        os.remove(ALERT_STATE_FILE)
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        log.error("Failed to clear alert state: %s", e)
-
-
-def load_alert_state():
-    """Load persisted alert state from disk. Returns (state, attributes) or None."""
-    try:
-        with open(ALERT_STATE_FILE) as f:
-            data = json.load(f)
-        return data.get("state"), data.get("attributes", {})
-    except FileNotFoundError:
-        return None
-    except Exception as e:
-        log.error("Failed to load alert state: %s", e)
-        return None
-
-
-def is_alert_expired(attributes):
-    """Check if a persisted alert has passed its expiration time."""
-    expires = attributes.get("expires")
-    if not expires:
-        return False
-    try:
-        expires_dt = datetime.fromisoformat(expires)
-        return datetime.now(timezone.utc) > expires_dt
-    except (ValueError, TypeError):
-        return False
+    return fire_ha_event(state, attributes)
 
 
 # ---------------------------------------------------------------------------
@@ -383,50 +329,22 @@ def is_duplicate(raw_msg):
 
 def main():
     log.info("SAME handler started, reading from stdin")
-    log.info("HA target: %s -> %s", HA_URL, HA_ENTITY_ID)
-
-    # Restore persisted alert state or send idle
-    saved = load_alert_state()
-    if saved:
-        state, attributes = saved
-        if is_alert_expired(attributes):
-            log.info("Persisted alert expired (was: %s, expired: %s), clearing",
-                     state, attributes.get("expires"))
-            send_idle_status()
-        else:
-            log.info("Restoring persisted alert: %s (expires: %s)",
-                     state, attributes.get("expires"))
-            attributes["signal_status"] = read_signal_status()
-            send_to_ha(state, attributes)
-    else:
-        send_idle_status()
+    log.info("HA target: %s", HA_EVENT_URL)
 
     import select
 
     lines_received = 0
     last_heartbeat = time.time()
-    last_expiry_check = time.time()
 
     while True:
-        # Use select with timeout so we can emit heartbeats and check
-        # expiration even when multimon-ng produces no output
+        # Use select with timeout so we can emit heartbeats even when
+        # multimon-ng produces no output
         ready, _, _ = select.select([sys.stdin], [], [], 60)
 
         now = time.time()
         if now - last_heartbeat >= 300:
             log.info("Heartbeat: %d lines received from multimon-ng", lines_received)
             last_heartbeat = now
-
-        # Check if active alert has expired
-        if now - last_expiry_check >= 60:
-            last_expiry_check = now
-            saved = load_alert_state()
-            if saved:
-                state, attributes = saved
-                if is_alert_expired(attributes):
-                    log.info("Active alert expired: %s (expired: %s)",
-                             state, attributes.get("expires"))
-                    send_idle_status()
 
         if not ready:
             continue

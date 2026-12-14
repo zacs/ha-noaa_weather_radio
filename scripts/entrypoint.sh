@@ -273,7 +273,7 @@ main() {
     log "  Stall timeout: ${SDR_STALL_TIMEOUT}s"
     log "  Icecast: $ICECAST_HOST:$ICECAST_PORT$ICECAST_MOUNT"
     log "  HA URL: ${HA_URL:-not configured}"
-    log "  HA Entity: ${HA_ENTITY_ID:-not configured}"
+    log "  HA event: noaa_weather_radio"
 
     if ! [[ "$SDR_STALL_TIMEOUT" =~ ^[0-9]+$ ]] || (( SDR_STALL_TIMEOUT < 10 )); then
         log_warn "SDR_STALL_TIMEOUT must be a whole number of seconds >= 10; using 30"
